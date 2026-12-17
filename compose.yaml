@@ -1,0 +1,96 @@
+x-store: &store
+  S3_ENDPOINT: http://storage:9000
+  AWS_ACCESS_KEY_ID: localstore
+  AWS_SECRET_ACCESS_KEY: ${STORE_PASSWORD:?Run python init_env.py}
+x-db: &db
+  PGHOST: postgres
+  PGDATABASE: jobs
+  PGUSER: jobs
+  PGPASSWORD: ${DB_PASSWORD:?Run python init_env.py}
+x-app: &app
+  image: cloud-job-queue:local
+  build: app
+  environment:
+    <<: [*db, *store]
+    MQ_HOST: rabbit
+    MQ_USER: jobs
+    MQ_PASSWORD: ${MQ_PASSWORD:?Run python init_env.py}
+  depends_on:
+    init:
+      condition: service_completed_successfully
+    rabbit:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: jobs
+      POSTGRES_USER: jobs
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - records:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "jobs"]
+      interval: 3s
+      timeout: 4s
+      retries: 25
+  rabbit:
+    image: rabbitmq:4-alpine
+    hostname: rabbit
+    environment:
+      RABBITMQ_DEFAULT_USER: jobs
+      RABBITMQ_DEFAULT_PASS: ${MQ_PASSWORD}
+    volumes:
+      - messages:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 6s
+      retries: 30
+  storage:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: localstore
+      MINIO_ROOT_PASSWORD: ${STORE_PASSWORD}
+    volumes:
+      - objects:/data
+  init:
+    image: cloud-job-queue:local
+    build: app
+    environment:
+      <<: [*db, *store]
+    command: python init_store.py
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage:
+        condition: service_started
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:8082:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/ready',timeout=3)"]
+      interval: 3s
+      timeout: 5s
+      retries: 25
+  creator:
+    <<: *app
+    command: python job_creator.py
+    restart: on-failure
+  executor:
+    image: cloud-job-queue:local
+    build: app
+    environment: *db
+    command: python executor.py
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: on-failure
+
+volumes:
+  records:
+  messages:
+  objects:

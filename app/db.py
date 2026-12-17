@@ -1,185 +1,89 @@
+from contextlib import closing, contextmanager
+
 import psycopg2
-import pandas as pd
+from psycopg2.extras import Json, RealDictCursor
 
 
-import os
-conn = psycopg2.connect(os.environ["DATABASE_URL"])
-
-query_sql = 'SELECT VERSION()'
-
-cur = conn.cursor()
-cur.execute(query_sql)
-cur.fetchone()[0]
-
-
-def ex(q):
-    cur.execute(q)
-    conn.commit()
-
-
-def create_uploads():
-    q = '''
-    CREATE TABLE uploads(
-        id SERIAL PRIMARY KEY,
-        email varchar(50),
-        inputs varchar(1000) ,
-        language varchar(10) ,
-        enable boolean
-    )
-    '''
-    cur.execute(q)
-    conn.commit()
-
-
-def create_jobs():
-    q = '''
-    CREATE TABLE jobs(
-        id SERIAL PRIMARY KEY,
-        upload INT,
-        job varchar(1000) ,
-        status varchar(10) ,
-        CONSTRAINT fk_upload
-          FOREIGN KEY(upload)
-	          REFERENCES uploads(id)
-    )
-    '''
-    cur.execute(q)
-    conn.commit()
-
-
-def create_results():
-    q = '''
-    CREATE TABLE results(
-        id SERIAL PRIMARY KEY,
-        email varchar(100),
-        job INT,
-        output varchar(1000) ,
-        status varchar(100) ,
-        excecution_date timestamp,
-        CONSTRAINT fk_job
-          FOREIGN KEY(job)
-	          REFERENCES jobs(id)
-
-    );
-    '''
-    cur.execute(q)
-    conn.commit()
-
-
-def rollback():
-    conn.rollback()
+@contextmanager
+def cursor():
+    # libpq uses the PG* environment variables supplied by Compose.
+    with closing(psycopg2.connect(connect_timeout=5)) as conn:
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            yield cur
 
 
 def create_tables():
-    create_uploads()
-    create_jobs()
-    create_results()
+    with cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS uploads (
+                id UUID PRIMARY KEY,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                id BIGSERIAL PRIMARY KEY,
+                upload UUID UNIQUE NOT NULL REFERENCES uploads(id),
+                job BYTEA NOT NULL,
+                deliveries INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS results (
+                job BIGINT PRIMARY KEY REFERENCES jobs(id),
+                status TEXT NOT NULL CHECK (status IN ('pending','done','failed')),
+                output JSONB,
+                execution_date TIMESTAMPTZ
+            );
+        """)
 
 
-def get_undone_jobs():
-    q = """
-    SELECT * FROM jobs WHERE status = 'none'
-    """
-    cur.execute(q)
-    colnames = [desc[0] for desc in cur.description]
-    return pd.DataFrame(cur.fetchall(), columns=colnames)
-
-
-def get_email(upload_id):
-    q = f"""
-    SELECT email FROM uploads WHERE id = {upload_id}
-    """
-    cur.execute(q)
-    return cur.fetchone()[0]
-
-
-def execute_fail(upload_id):
-    q = f"""
-    UPDATE uploads SET enable = false WHERE id = {upload_id}
-    """
-    cur.execute(q)
-    conn.commit()
-
-
-def job_executed(job_id , output):
-    q = f"""
-    UPDATE jobs SET status = 'executed' WHERE id = {job_id}
-    """
-    ex(q)
-
-    q = f"""
-    UPDATE results SET status = 'done' ,excecution_date = CURRENT_TIMESTAMP , output = '{output}'  WHERE job = {job_id}
-    """
-    ex(q)
-
+def add_upload(upload_id):
+    with cursor() as cur:
+        cur.execute("INSERT INTO uploads (id) VALUES (%s)", (upload_id,))
 
 
 def get_upload_enable(upload_id):
-    q = f"""
-    SELECT enable FROM uploads WHERE id = {upload_id}
-    """
-    ex(q)
-    return bool(cur.fetchone()[0])
-
-
-def get_lang_input(upload_id):
-    q = f"""
-    SELECT language , inputs FROM uploads WHERE id = {upload_id}
-    """
-    ex(q)
-    return cur.fetchone()
+    with cursor() as cur:
+        cur.execute("SELECT id FROM uploads WHERE id = %s", (upload_id,))
+        return cur.fetchone() is not None
 
 
 def add_job(upload_id, job):
-    q = f"""
-    INSERT INTO jobs(upload,job,status) VALUES (%s , %s , %s );
-    """
-    cur.execute(q, (upload_id, job, 'none'))
-    conn.commit()
-
-def add_result(email,job,output,status):
-    q = f"""
-    INSERT INTO results(email,job,output,status,excecution_date) VALUES (%s , %s , %s ,%s , CURRENT_TIMESTAMP );
-    """
-    cur.execute(q, (email,job,output,status))
-    conn.commit()
-
-
-def get_new_upload_id():
-    q = f"""
-    SELECT id from uploads ORDER BY id DESC;
-    """
-    ex(q)
-    last = cur.fetchone()
-    if last is not None:
-        return last[0] + 1
-    return 0
+    # A replay records another delivery without replacing input or resetting the result.
+    with cursor() as cur:
+        cur.execute("""
+            INSERT INTO jobs (upload, job) VALUES (%s, %s)
+            ON CONFLICT (upload) DO UPDATE SET deliveries = jobs.deliveries + 1
+            RETURNING id
+        """, (upload_id, job))
+        job_id = cur.fetchone()["id"]
+        cur.execute("""
+            INSERT INTO results (job, status) VALUES (%s, 'pending')
+            ON CONFLICT (job) DO NOTHING
+        """, (job_id,))
+    return job_id
 
 
-def get_new_job_id():
-    q = f"""
-    SELECT id from jobs ORDER BY id DESC;
-    """
-    ex(q)
-    last = cur.fetchone()
-    if last is not None:
-        return last[0] + 1
-    return 0
-
-def add_upload(email, inps, lang):
-    q = f"""
-    INSERT INTO uploads(email,inputs,language , enable) VALUES ('{email}' , {inps} , '{lang}' , true );
-    """
-    ex(q)
+def get_undone_job(cur):
+    cur.execute("""
+        SELECT j.id, j.job FROM jobs j JOIN results r ON r.job = j.id
+        WHERE r.status = 'pending' ORDER BY j.id
+        LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+    """)
+    return cur.fetchone()
 
 
-def get(tb_name):
-    ex(f"select * from {tb_name}")
-    colnames = [desc[0] for desc in cur.description]
-    return pd.DataFrame(cur.fetchall() , columns=colnames)
+def job_executed(cur, job_id, status, output):
+    cur.execute("""
+        UPDATE results SET status = %s, output = %s, execution_date = now()
+        WHERE job = %s AND status = 'pending'
+    """, (status, Json(output), job_id))
 
 
-def get_result_for_user(email):
-    cur.execute(f"select * from results where email = %s " , (email , ))
-    colnames = [desc[0] for desc in cur.description]
-    return pd.DataFrame(cur.fetchall() , columns=colnames)
+def get_result(upload_id):
+    with cursor() as cur:
+        cur.execute("""
+            SELECT u.id AS upload_id, j.id AS job_id,
+                   COALESCE(j.deliveries, 0) AS deliveries,
+                   COALESCE(r.status, 'uploaded') AS status, r.output
+            FROM uploads u LEFT JOIN jobs j ON u.id = j.upload
+            LEFT JOIN results r ON r.job = j.id WHERE u.id = %s
+        """, (upload_id,))
+        return cur.fetchone()

@@ -1,58 +1,30 @@
-import schedule
 import time
+
 import db
-from datetime import datetime as dt
-import requests
-
-def codex(job):
-    raise RuntimeError("External execution removed from this snapshot")
-
-def email(*args):
-    raise RuntimeError("Mail delivery removed from this snapshot")
-
-def result(response , upload_id , job_id):
-    error = response['error']
-    user_email = db.get_email(upload_id)
-
-    if len(error):
-        email(user_email ,'galamba - error' , error)
-        db.execute_fail(upload_id)
-        print("error dashata")
-    else:
-        output = response["output"]
-        email(user_email  , 'galamba - ok', output)
 
 
-
-
+def analyze(data):
+    text = data.decode("utf-8")
+    return {"bytes": len(data), "lines": len(text.splitlines()), "words": len(text.split())}
 
 
 def job():
-    print(dt.now())
-    print(' ==> ')
-    jobs = db.get_undone_jobs()
-    if len(jobs):
-        print(f'Doing {len(jobs)} jobs')
-        for i in jobs.itertuples():
-            _ , _id , upload , job , status = i
-            response = codex(job)
-            result(response , upload , job)
-            output = response["output"]
-            db.job_executed(_id , output)
-            print('done')
+    with db.cursor() as cur:
+        record = db.get_undone_job(cur)
+        if not record:
+            return False
+        try:
+            output = analyze(bytes(record["job"]))
+            status = "done"
+        except UnicodeDecodeError:
+            output = {"error": "Input must be UTF-8 text"}
+            status = "failed"
+        db.job_executed(cur, record["id"], status, output)
+    print(f"Job {record['id']} {status}")
+    return True
 
 
-    else:
-        print('No Job')
-
-
-
-
-
-
-
-
-
-
-
-job()
+if __name__ == "__main__":
+    while True:
+        if not job():
+            time.sleep(1)
